@@ -1,4 +1,4 @@
--- Anime Pixel Legends | Cloudflare Key Loader V1
+-- Anime Pixel Legends | Cloudflare Key Loader V3 (automatic key restore)
 -- KEY UI uses verified APL pixel atlas and PressStart2P font from V16.4.105.
 -- MAIN V16.4.105 remains a separate, unchanged file stored privately in Cloudflare Workers KV.
 -- Install: change the URL below to YOUR deployed Worker URL (HTTPS, no trailing slash).
@@ -18,8 +18,31 @@ if old then old:Destroy() end
 local alive = true
 local busy = false
 local gui
-local remembered = false
+-- Keep the original file name so previously saved keys remain compatible.
+-- Note: this saves the key in readable text on the local executor filesystem.
+-- Physical-device security is not guaranteed (client-controlled environment).
 local SAVE_FILE = "APL_KEY_DEVICE_CACHE_V1.txt"
+local fileStorage = (type(writefile)=="function" and type(readfile)=="function" and type(isfile)=="function")
+local function clearSavedKey()
+    if type(delfile)=="function" then pcall(delfile,SAVE_FILE)
+    elseif type(writefile)=="function" then pcall(writefile,SAVE_FILE,"") end
+end
+local function loadSavedKey()
+    if not fileStorage then return nil end
+    local exists=false
+    pcall(function() exists=isfile(SAVE_FILE) end)
+    if not exists then return nil end
+    local ok,saved=pcall(readfile,SAVE_FILE)
+    if not ok or type(saved)~="string" then return nil end
+    saved=saved:upper():gsub("%s+", "")
+    if #saved<20 or #saved>100 then return nil end
+    return saved
+end
+local function storeSavedKey(key)
+    if not fileStorage then return false end
+    local ok=pcall(writefile,SAVE_FILE,key)
+    return ok
+end
 local connections = {}
 local function link(signal, callback)
     local c = signal:Connect(callback)
@@ -149,6 +172,7 @@ end
 gui=newObj("ScreenGui",playerGui,{
     Name="APL_KeyGate_V1",ResetOnSpawn=false,IgnoreGuiInset=true,
     DisplayOrder=150,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,
+    Enabled=false, -- Do not flash the KEY GUI on successful automatic login.
 })
 local shade=newObj("Frame",gui,{
     BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.42,
@@ -191,8 +215,7 @@ local input=newObj("TextBox",inputFrame,{
 })
 pcall(function()input.FontFace=Font.new(PIXEL_FONT)end)
 local status=label(root,"ENTER A VALID KEY",31,170,478,34,10,WHITE)
-local submit=nativeButton(root,"VERIFY KEY",83,216,260,45,"gold")
-local saveBtn=nativeButton(root,"SAVE: OFF",360,216,104,45,"idle")
+local submit=nativeButton(root,"VERIFY KEY",83,216,374,45,"gold")
 label(root,"Key access only. Server inventory is not changed.",35,271,469,19,8,GRAY)
 
 local function setStatus(text,col)
@@ -211,51 +234,101 @@ local codeLabels={
     SCRIPT_NOT_READY="ADMIN HAS NOT UPLOADED SCRIPT", RATE_LIMIT="TOO MANY TRIES",
     TICKET_INVALID="SESSION EXPIRED", INVALID_REQUEST="INVALID REQUEST",
     SERVER_ERROR="CLOUDFLARE ERROR",
+    REENTER_KEY="DEVICE RESET | ENTER KEY AGAIN",
 }
-local function applyKey(key)
-    if not alive or busy then return end
-    if WORKER_URL:find("REPLACE_WITH_YOUR_WORKER",1,true) then
-        setStatus("SET CLOUDFLARE URL FIRST",RED);return
+local function showGate(message, color)
+    if not alive then return end
+    gui.Enabled=true
+    if message then setStatus(message,color or WHITE) end
+end
+local function promptAfterFailedAuto(key, code, fallback)
+    if code=="REENTER_KEY" or code=="BLOCKED" or code=="INVALID_KEY"
+       or code=="LOCKED_OTHER_DEVICE" or code=="EXPIRED" then
+        -- Account/key state changed on the server: cached access must stop.
+        clearSavedKey()
+        input.Text=""
+        showGate(codeLabels[code] or "ENTER KEY AGAIN",RED)
+    else
+        -- Transient network/server failures do NOT erase a previously valid key.
+        -- Keep it prefilled so VERIFY KEY retries without requiring re-entry.
+        input.Text=key
+        showGate(codeLabels[code] or fallback or "CHECK FAILED | RETRY",RED)
     end
+end
+local function applyKey(key, automatic)
+    if not alive or busy then return end
     key=tostring(key or ""):upper():gsub("%s+","")
-    if #key<20 or #key>100 then setStatus("WRONG KEY",RED);return end
+    if WORKER_URL:find("REPLACE_WITH_YOUR_WORKER",1,true) then
+        showGate("SET CLOUDFLARE URL FIRST",RED);return
+    end
+    if #key<20 or #key>100 then
+        if automatic then clearSavedKey() end
+        input.Text=""
+        showGate("WRONG KEY",RED)
+        return
+    end
     local device=deviceIdentifier()
-    if not device then setStatus("DEVICE ID UNAVAILABLE",RED);return end
-    if not httpRequest() then setStatus("HTTPS POST NOT SUPPORTED",RED);return end
+    if not device then showGate("DEVICE ID UNAVAILABLE",RED);return end
+    if not httpRequest() then showGate("HTTPS POST NOT SUPPORTED",RED);return end
     lockButtons(true)
-    setStatus("VERIFYING KEY...",GOLD)
+    setStatus(automatic and "RESTORING KEY..." or "VERIFYING KEY...",GOLD)
     task.spawn(function()
-        local response,err=postJson("/api/validate",{key=key,device=device,robloxUserId=tostring(localPlayer.UserId)})
+        local response,err=postJson("/api/validate",{
+            key=key,device=device,robloxUserId=tostring(localPlayer.UserId),
+            auto=automatic==true, -- Worker treats auto login differently after Reset Device.
+        })
         if not alive then return end
-        if not response then lockButtons(false);setStatus(err or "NETWORK ERROR",RED);return end
+        if not response then
+            lockButtons(false)
+            if automatic then promptAfterFailedAuto(key,nil,err or "NETWORK ERROR | RETRY")
+            else showGate(err or "NETWORK ERROR",RED) end
+            return
+        end
         local data=jsonResult(response)
         if not data or data.ok~=true then
             lockButtons(false)
-            setStatus(codeLabels[data and data.code] or "KEY CHECK FAILED",RED)
+            if automatic then promptAfterFailedAuto(key,data and data.code,"KEY CHECK FAILED | RETRY")
+            else showGate(codeLabels[data and data.code] or "KEY CHECK FAILED",RED) end
             return
         end
         local ticket=data.ticket
-        if type(ticket)~="string" then lockButtons(false);setStatus("INVALID SERVER TICKET",RED);return end
+        if type(ticket)~="string" then
+            lockButtons(false)
+            showGate("INVALID SERVER TICKET",RED)
+            return
+        end
         setStatus("KEY CORRECT  |  LOADING...",GREEN)
-        if remembered and type(writefile)=="function" then pcall(writefile,SAVE_FILE,key) end
         local scriptResponse,scriptErr=postJson("/api/script",{ticket=ticket,device=device})
         if not alive then return end
-        if not scriptResponse then lockButtons(false);setStatus(scriptErr or "SCRIPT DOWNLOAD FAILED",RED);return end
+        if not scriptResponse then
+            lockButtons(false)
+            showGate(scriptErr or "SCRIPT DOWNLOAD FAILED",RED)
+            return
+        end
         if tonumber(scriptResponse.StatusCode)~=200 or type(scriptResponse.Body)~="string" then
             local errorBody=jsonResult(scriptResponse)
-            lockButtons(false);setStatus(codeLabels[errorBody and errorBody.code] or "SCRIPT DOWNLOAD FAILED",RED);return
+            lockButtons(false)
+            showGate(codeLabels[errorBody and errorBody.code] or "SCRIPT DOWNLOAD FAILED",RED)
+            return
         end
         if type(loadstring)~="function" then
-            lockButtons(false);setStatus("LOADSTRING NOT AVAILABLE",RED);return
+            lockButtons(false)
+            showGate("LOADSTRING NOT AVAILABLE",RED)
+            return
         end
         local compiled,compileError=loadstring(scriptResponse.Body,"@APL_PROTECTED_MAIN")
         if type(compiled)~="function" then
-            lockButtons(false);setStatus("MAIN COMPILE ERROR",RED)
+            lockButtons(false)
+            showGate("MAIN COMPILE ERROR",RED)
             warn("[APL KEY] Compilation failed:",compileError)
             return
         end
+        -- Save automatically only AFTER validation and MAIN download/compile
+        -- succeeded. Every later launch still checks Cloudflare online.
+        if not storeSavedKey(key) then
+            warn("[APL KEY] File persistence unavailable. Auto-login on next game session cannot be guaranteed.")
+        end
         setStatus("KEY CORRECT  |  STARTING...",GREEN)
-        -- MAIN is unchanged. Gate is removed before launching MAIN's own UI.
         closeGate()
         task.spawn(function()
             local ok,launchErr=pcall(compiled)
@@ -263,28 +336,17 @@ local function applyKey(key)
         end)
     end)
 end
-link(submit.Activated,function()applyKey(input.Text)end)
-link(input.FocusLost,function(enter) if enter then applyKey(input.Text) end end)
-link(saveBtn.Activated,function()
-    remembered=not remembered
-    saveBtn.ImageColor3=remembered and GOLD or GRAY
-    local t=saveBtn:FindFirstChildOfClass("TextLabel")
-    if t then t.Text=remembered and "SAVE: ON" or "SAVE: OFF" end
-    if not remembered and type(delfile)=="function" then pcall(delfile,SAVE_FILE) end
-end)
-if type(isfile)=="function" and type(readfile)=="function" then
-    local exists=false
-    pcall(function() exists=isfile(SAVE_FILE) end)
-    if exists then
-        local success,value=pcall(readfile,SAVE_FILE)
-        if success and type(value)=="string" and #value>20 and #value<120 then
-            input.Text=value
-            remembered=true
-            saveBtn.ImageColor3=GOLD
-            local t=saveBtn:FindFirstChildOfClass("TextLabel")
-            if t then t.Text="SAVE: ON" end
-        end
-    end
+link(submit.Activated,function()applyKey(input.Text,false)end)
+link(input.FocusLost,function(enter) if enter then applyKey(input.Text,false) end end)
+
+-- Launch in a hidden state when we have a saved key. The user sees MAIN
+-- directly after a successful online verification; no SAVE toggle is needed.
+local saved=loadSavedKey()
+if saved then
+    input.Text=saved
+    task.defer(function()
+        if alive then applyKey(saved,true) end
+    end)
+else
+    showGate(fileStorage and "ENTER A VALID KEY" or "KEY STORAGE NOT AVAILABLE | ENTER KEY",WHITE)
 end
--- No automatic key submission: opening the GUI remains visible for review.
-setStatus("ENTER A VALID KEY",WHITE)
